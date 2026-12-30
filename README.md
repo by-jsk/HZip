@@ -10,6 +10,9 @@
 
 ## 핵심 특징
 
+- **FastCDC 청크 단위 부분 중복 제거 (v3)**: Gear 롤링 해시(4KB~64KB)로 파일 내부를 콘텐츠 경계로 분할해, **파일이 일부만 수정된 여러 버전 사이에서도 공통 블록을 1번만 저장**합니다.
+- **내장 RAG BM25 검색 인덱스 & 무해제 검색 (v3)**: `.hzip` 아카이브를 디스크에 풀지 않고도 **수 밀리초(ms) 안에 문서 내용 BM25 검색 및 LLM용 텍스트 청크 즉시 추출**이 가능합니다.
+- **크로스플랫폼 Python RAG SDK (`python/hzip_rag.py`)**: 외부 의존성 0개로 Linux/macOS/Windows의 Gemini·LangChain·LlamaIndex·FastAPI 파이프라인에 바로 연결할 수 있습니다.
 - **3계층 계층적 전처리 (`HIER+LZMA2`)**: UTF-8 텍스트/로그에서 선행 0이 없는 정수만 분리하여
   1. **1계층**: 템플릿 사전 (리터럴 문자열 세그먼트)
   2. **2계층**: 라인별 템플릿 ID 델타 (`ZigZag + LEB128 Varint`)
@@ -91,6 +94,23 @@ HZip.exe x <아카이브.hzip> <출력폴더>
 
 # 아카이브 내부 목록 미리보기
 HZip.exe l <아카이브.hzip>
+
+# 압축 해제 없이 RAG BM25 전문 검색 (JSON 지원)
+HZip.exe search <아카이브.hzip> "SHA-256 무결성" -k 5 --json
+
+# LLM/RAG 파이프라인용 오버랩 텍스트 청크 JSON 추출
+HZip.exe rag-chunks <아카이브.hzip> "계층적 압축" -k 5 --chunk-size 800 --overlap 100
+```
+
+### Python RAG 파이프라인 바로 붙이기 (Linux / macOS / Windows, 외부 의존성 0개)
+```python
+from hzip_rag import HZipRAG
+
+# 압축을 풀지 않고 .hzip 지식베이스에서 바로 검색 및 LLM 컨텍스트 생성
+with HZipRAG("knowledge.hzip") as kb:
+    hits = kb.search("SHA-256 무결성 검증", top_k=5)
+    chunks = kb.retrieve_chunks("FastCDC", top_k=5, chunk_size=800, overlap=100)
+    context = kb.build_llm_context("계층적 압축 원리", top_k=4, max_chars=6000)
 ```
 
 ### Python 레퍼런스 실행 및 자동 테스트

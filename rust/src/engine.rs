@@ -15,19 +15,23 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
+use crate::rag::{chunk_text, make_snippet, RagChunk, RagIndex, RagSearchHit};
+
 pub const MAGIC: &[u8; 4] = b"HZIP";
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3; // v3 adds FastCDC chunk dedup + embedded RAG BM25 index (reads v1/v2/v3)
 pub const HEADER_SIZE: usize = 12;
 
 pub const MODE_STORE: u8 = 0;
 pub const MODE_LZMA2: u8 = 1;
 pub const MODE_HIERARCHICAL_LZMA2: u8 = 2;
+pub const MODE_FASTCDC: u8 = 3;
 
 pub fn mode_name(mode: u8) -> &'static str {
     match mode {
         MODE_STORE => "STORE",
         MODE_LZMA2 => "LZMA2",
         MODE_HIERARCHICAL_LZMA2 => "HIER+LZMA2",
+        MODE_FASTCDC => "FASTCDC",
         _ => "UNKNOWN",
     }
 }
@@ -54,6 +58,14 @@ pub struct SolidBlockMeta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkMeta {
+    pub id: usize,
+    pub solid_block: i64,
+    pub solid_offset: u64,
+    pub solid_length: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestEntry {
     pub path: String,
     #[serde(default)]
@@ -74,6 +86,8 @@ pub struct ManifestEntry {
     pub solid_length: u64,
     #[serde(default)]
     pub dedup: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_ids: Vec<usize>,
 }
 
 fn default_neg_one() -> i64 {
@@ -89,6 +103,10 @@ pub struct Manifest {
     pub level: u32,
     #[serde(default)]
     pub solid_blocks: Vec<SolidBlockMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunks: Vec<ChunkMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rag_index: Option<RagIndex>,
     #[serde(default)]
     pub entries: Vec<ManifestEntry>,
 }
@@ -97,6 +115,7 @@ fn default_level() -> u32 {
     6
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct CompressStats {
     pub input: PathBuf,
@@ -108,10 +127,13 @@ pub struct CompressStats {
     pub solid_blocks: usize,
     pub dedup_count: usize,
     pub dedup_saved_bytes: u64,
-    pub mode_counts: [usize; 3],
+    pub cdc_chunk_dedup_saved: u64,
+    pub rag_indexed_docs: usize,
+    pub mode_counts: [usize; 4],
     pub elapsed_sec: f64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ExtractStats {
     pub archive: PathBuf,
@@ -121,6 +143,7 @@ pub struct ExtractStats {
     pub elapsed_sec: f64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ArchivePreview {
     pub archive_path: PathBuf,
@@ -133,7 +156,66 @@ pub struct ArchivePreview {
     pub dedup_count: usize,
     pub dedup_saved_bytes: u64,
     pub solid_blocks_count: usize,
+    pub cdc_chunks_count: usize,
+    pub rag_indexed_docs: usize,
     pub entries: Vec<ManifestEntry>,
+}
+
+// =============================================================================
+// FastCDC (Content-Defined Chunking with Gear Rolling Hash)
+// Min 4 KB, Avg 16 KB, Max 64 KB — deterministic across Rust & Python
+// =============================================================================
+
+const CDC_MIN: usize = 4096;
+const CDC_MAX: usize = 65536;
+const CDC_MASK: u64 = 0x0000_0000_0000_3FFF; // 14 bits -> avg 16 KB chunks
+
+fn gear_table() -> [u64; 256] {
+    // Deterministic SplitMix64 table (identical in Python hzip_rag.py)
+    let mut table = [0u64; 256];
+    let mut z: u64 = 0x9E37_79B9_7F4A_7C15;
+    for slot in &mut table {
+        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut x = z;
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        *slot = x ^ (x >> 31);
+    }
+    table
+}
+
+/// Split bytes into content-defined chunks (4KB..64KB) using Gear rolling hash.
+pub fn fastcdc_split(data: &[u8]) -> Vec<&[u8]> {
+    if data.len() <= CDC_MIN {
+        return vec![data];
+    }
+    let table = gear_table();
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let total = data.len();
+
+    while start < total {
+        let remaining = total - start;
+        if remaining <= CDC_MIN {
+            chunks.push(&data[start..total]);
+            break;
+        }
+        let max_end = (start + CDC_MAX).min(total);
+        let mut fp: u64 = 0;
+        let mut pos = start + CDC_MIN;
+        let mut cut = max_end;
+        while pos < max_end {
+            fp = (fp << 1).wrapping_add(table[data[pos] as usize]);
+            if (fp & CDC_MASK) == 0 {
+                cut = pos + 1;
+                break;
+            }
+            pos += 1;
+        }
+        chunks.push(&data[start..cut]);
+        start = cut;
+    }
+    chunks
 }
 
 // =============================================================================
@@ -188,7 +270,6 @@ fn decode_uvarint(buf: &[u8], pos: &mut usize) -> Result<u128, String> {
 // Fast Bit-Exact Line Splitter & Integer Tokenizer (Matches Python HZip 100%)
 // =============================================================================
 
-/// Exact equivalent of Python `str.splitlines(keepends=True)` for \r\n, \n, \r.
 fn split_lines_keepends(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut lines = Vec::new();
@@ -220,9 +301,6 @@ fn split_lines_keepends(text: &str) -> Vec<&str> {
     lines
 }
 
-/// Split a line into (literal_segments, parsed_integers) where integers are
-/// ASCII runs matching `(?<![0-9])(0|[1-9][0-9]{0,17})(?![0-9])`.
-/// Guarantees 100% bit-exact round-trip with zero leading-zero loss.
 fn split_line_template<'a>(line: &'a str) -> (Vec<&'a str>, Vec<i128>) {
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -238,12 +316,10 @@ fn split_line_template<'a>(line: &'a str) -> (Vec<&'a str>, Vec<i128>) {
                 i += 1;
             }
             let dlen = i - start;
-            // Valid if: "0" (dlen == 1) OR starts with '1'..='9' and dlen <= 18
             let valid = (dlen == 1) || (bytes[start] != b'0' && dlen <= 18);
             if valid {
                 segments.push(&line[last_end..start]);
-                let num_str = &line[start..i];
-                let val: i128 = num_str.parse().unwrap();
+                let val: i128 = line[start..i].parse().unwrap();
                 values.push(val);
                 last_end = i;
             }
@@ -301,7 +377,6 @@ pub fn hierarchical_encode(data: &[u8]) -> Option<Vec<u8>> {
 
     let mut out = Vec::with_capacity(data.len() / 2);
 
-    // Layer 1: Template Dictionary
     encode_uvarint(templates.len() as u128, &mut out);
     for segments in &templates {
         encode_uvarint(segments.len() as u128, &mut out);
@@ -312,7 +387,6 @@ pub fn hierarchical_encode(data: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    // Layer 2: Line-by-line Template ID Delta (ZigZag + LEB128)
     encode_uvarint(line_tids.len() as u128, &mut out);
     let mut prev_tid: i128 = 0;
     for tid in line_tids {
@@ -321,7 +395,6 @@ pub fn hierarchical_encode(data: &[u8]) -> Option<Vec<u8>> {
         prev_tid = cur;
     }
 
-    // Layer 3: Per-template, Per-column Integer Delta (ZigZag + LEB128)
     for cols in &template_cols {
         for col_vals in cols {
             let mut prev_val: i128 = 0;
@@ -338,7 +411,6 @@ pub fn hierarchical_encode(data: &[u8]) -> Option<Vec<u8>> {
 pub fn hierarchical_decode(buf: &[u8]) -> Result<Vec<u8>, String> {
     let mut pos: usize = 0;
 
-    // Layer 1: Template Dictionary
     let num_templates = decode_uvarint(buf, &mut pos)? as usize;
     let mut templates: Vec<Vec<String>> = Vec::with_capacity(num_templates);
     for _ in 0..num_templates {
@@ -358,7 +430,6 @@ pub fn hierarchical_decode(buf: &[u8]) -> Result<Vec<u8>, String> {
         templates.push(segs);
     }
 
-    // Layer 2: Line-by-line Template ID Delta
     let num_lines = decode_uvarint(buf, &mut pos)? as usize;
     let mut line_tids = Vec::with_capacity(num_lines);
     let mut template_counts = vec![0usize; num_templates];
@@ -374,7 +445,6 @@ pub fn hierarchical_decode(buf: &[u8]) -> Result<Vec<u8>, String> {
         template_counts[tid] += 1;
     }
 
-    // Layer 3: Per-template, Per-column Integer Delta
     let mut template_cols: Vec<Vec<Vec<i128>>> = Vec::with_capacity(num_templates);
     for tid in 0..num_templates {
         let count = template_counts[tid];
@@ -401,7 +471,6 @@ pub fn hierarchical_decode(buf: &[u8]) -> Result<Vec<u8>, String> {
         ));
     }
 
-    // Reconstruct Exact Lines
     let mut cursors = vec![0usize; num_templates];
     let mut out = String::with_capacity(buf.len() * 2);
     for tid in line_tids {
@@ -536,23 +605,26 @@ pub fn safe_extract_path(dest_dir: &Path, archive_path: &str) -> Result<PathBuf,
     for p in &parts {
         target.push(p);
     }
-    // Verify no parent traversal components
-    for comp in target.strip_prefix(dest_dir).map_err(|_| format!("Zip Slip blocked: {archive_path:?}"))?.components() {
+    for comp in target
+        .strip_prefix(dest_dir)
+        .map_err(|_| format!("Zip Slip blocked: {archive_path:?}"))?
+        .components()
+    {
         if !matches!(comp, Component::Normal(_)) {
-            return Err(format!("Zip Slip blocked (non-normal component): {archive_path:?}"));
+            return Err(format!(
+                "Zip Slip blocked (non-normal component): {archive_path:?}"
+            ));
         }
     }
     Ok(target)
 }
 
 // =============================================================================
-// Archive Inspection (Fast Preview without Extracting)
+// Archive Manifest Reader & Inspection
 // =============================================================================
 
-pub fn inspect_archive(archive_path: &Path) -> Result<ArchivePreview, String> {
-    let meta = fs::metadata(archive_path).map_err(|e| format!("파일 열기 실패: {e}"))?;
+fn read_manifest_and_base(archive_path: &Path) -> Result<(File, u16, u64, Manifest), String> {
     let mut f = File::open(archive_path).map_err(|e| format!("파일 열기 실패: {e}"))?;
-
     let mut header = [0u8; HEADER_SIZE];
     f.read_exact(&mut header)
         .map_err(|_| "유효하지 않은 HZip 파일입니다 (헤더 손상)".to_string())?;
@@ -560,7 +632,7 @@ pub fn inspect_archive(archive_path: &Path) -> Result<ArchivePreview, String> {
         return Err("유효하지 않은 HZip 매직 헤더입니다".to_string());
     }
     let version = u16::from_le_bytes([header[4], header[5]]);
-    if version != 1 && version != 2 {
+    if version < 1 || version > 3 {
         return Err(format!("지원하지 않는 HZip 버전입니다: v{version}"));
     }
     let manifest_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
@@ -575,6 +647,13 @@ pub fn inspect_archive(archive_path: &Path) -> Result<ArchivePreview, String> {
 
     let manifest: Manifest =
         serde_json::from_str(&m_json).map_err(|e| format!("매니페스트 JSON 파싱 실패: {e}"))?;
+    let payload_base = (HEADER_SIZE + manifest_len) as u64;
+    Ok((f, version, payload_base, manifest))
+}
+
+pub fn inspect_archive(archive_path: &Path) -> Result<ArchivePreview, String> {
+    let meta = fs::metadata(archive_path).map_err(|e| format!("파일 열기 실패: {e}"))?;
+    let (_f, version, _base, manifest) = read_manifest_and_base(archive_path)?;
 
     let mut total_files = 0usize;
     let mut total_orig = 0u64;
@@ -592,6 +671,8 @@ pub fn inspect_archive(archive_path: &Path) -> Result<ArchivePreview, String> {
         }
     }
 
+    let rag_docs = manifest.rag_index.as_ref().map(|r| r.doc_count).unwrap_or(0);
+
     Ok(ArchivePreview {
         archive_path: archive_path.to_path_buf(),
         archive_size: meta.len(),
@@ -603,12 +684,209 @@ pub fn inspect_archive(archive_path: &Path) -> Result<ArchivePreview, String> {
         dedup_count,
         dedup_saved_bytes: dedup_saved,
         solid_blocks_count: manifest.solid_blocks.len(),
+        cdc_chunks_count: manifest.chunks.len(),
+        rag_indexed_docs: rag_docs,
         entries: manifest.entries,
     })
 }
 
+/// Decompress a single entry on-demand with SHA-256 verification (for RAG retrieval).
+fn decode_single_entry(
+    f: &mut File,
+    payload_base: u64,
+    entry: &ManifestEntry,
+    solid_map: &HashMap<i64, SolidBlockMeta>,
+    chunk_map: &HashMap<usize, ChunkMeta>,
+    block_cache: &mut HashMap<i64, Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    let load_block = |bid: i64,
+                      f: &mut File,
+                      block_cache: &mut HashMap<i64, Vec<u8>>|
+     -> Result<(), String> {
+        if !block_cache.contains_key(&bid) {
+            let blk = solid_map
+                .get(&bid)
+                .ok_or_else(|| format!("누락된 솔리드 블록 #{bid}"))?;
+            f.seek(SeekFrom::Start(payload_base + blk.offset))
+                .map_err(|e| format!("Seek 실패: {e}"))?;
+            let mut comp = vec![0u8; blk.compressed_size as usize];
+            f.read_exact(&mut comp)
+                .map_err(|_| format!("솔리드 블록 #{bid} 손상"))?;
+            let data = lzma2_decompress(&comp)?;
+            block_cache.insert(bid, data);
+        }
+        Ok(())
+    };
+
+    let raw_data: Vec<u8> = if entry.mode == MODE_FASTCDC && !entry.chunk_ids.is_empty() {
+        let mut assembled = Vec::with_capacity(entry.size as usize);
+        for &cid in &entry.chunk_ids {
+            let cm = chunk_map
+                .get(&cid)
+                .ok_or_else(|| format!("누락된 FastCDC 청크 #{cid}"))?;
+            load_block(cm.solid_block, f, block_cache)?;
+            let blk_data = &block_cache[&cm.solid_block];
+            let s = cm.solid_offset as usize;
+            let e = s + cm.solid_length as usize;
+            if e > blk_data.len() {
+                return Err(format!("청크 오프셋 초과: {}", entry.path));
+            }
+            assembled.extend_from_slice(&blk_data[s..e]);
+        }
+        assembled
+    } else if entry.solid_block >= 0 {
+        load_block(entry.solid_block, f, block_cache)?;
+        let blk_data = &block_cache[&entry.solid_block];
+        let s = entry.solid_offset as usize;
+        let e = s + entry.solid_length as usize;
+        if e > blk_data.len() {
+            return Err(format!("솔리드 오프셋 초과: {}", entry.path));
+        }
+        let slice = &blk_data[s..e];
+        if entry.mode == MODE_HIERARCHICAL_LZMA2 {
+            hierarchical_decode(slice)?
+        } else {
+            slice.to_vec()
+        }
+    } else {
+        f.seek(SeekFrom::Start(payload_base + entry.offset))
+            .map_err(|e| format!("Seek 실패: {e}"))?;
+        let mut comp = vec![0u8; entry.compressed_size as usize];
+        f.read_exact(&mut comp)
+            .map_err(|_| format!("페이로드 손상: {}", entry.path))?;
+        match entry.mode {
+            MODE_STORE => comp,
+            MODE_LZMA2 => lzma2_decompress(&comp)?,
+            MODE_HIERARCHICAL_LZMA2 => {
+                let pre = lzma2_decompress(&comp)?;
+                hierarchical_decode(&pre)?
+            }
+            m => return Err(format!("지원하지 않는 압축 모드: {m}")),
+        }
+    };
+
+    if raw_data.len() as u64 != entry.size {
+        return Err(format!(
+            "무결성 오류 (크기 불일치) {}: 예상 {} B, 실제 {} B",
+            entry.path,
+            entry.size,
+            raw_data.len()
+        ));
+    }
+    if sha256_hex(&raw_data) != entry.sha256 {
+        return Err(format!("SHA-256 무결성 검증 실패 ({})", entry.path));
+    }
+    Ok(raw_data)
+}
+
+/// Instant BM25 search directly inside a compressed `.hzip` v3 archive (NO extraction to disk!).
+pub fn search_archive_rag(
+    archive_path: &Path,
+    query: &str,
+    top_k: usize,
+) -> Result<Vec<RagSearchHit>, String> {
+    let (mut f, _ver, payload_base, manifest) = read_manifest_and_base(archive_path)?;
+    let rag_idx = manifest
+        .rag_index
+        .as_ref()
+        .ok_or("이 .hzip 아카이브에는 RAG 검색 인덱스가 없습니다 (v3로 압축 필요).".to_string())?;
+
+    let ranked = rag_idx.search_bm25(query, top_k);
+    if ranked.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let solid_map: HashMap<i64, SolidBlockMeta> = manifest
+        .solid_blocks
+        .iter()
+        .map(|b| (b.id, b.clone()))
+        .collect();
+    let chunk_map: HashMap<usize, ChunkMeta> = manifest
+        .chunks
+        .iter()
+        .map(|c| (c.id, c.clone()))
+        .collect();
+    let mut block_cache: HashMap<i64, Vec<u8>> = HashMap::new();
+
+    let mut hits = Vec::with_capacity(ranked.len());
+    for (entry_idx, score) in ranked {
+        if let Some(entry) = manifest.entries.get(entry_idx) {
+            let raw = decode_single_entry(
+                &mut f,
+                payload_base,
+                entry,
+                &solid_map,
+                &chunk_map,
+                &mut block_cache,
+            )?;
+            let text = String::from_utf8_lossy(&raw);
+            let snippet = make_snippet(&text, query, 160);
+            hits.push(RagSearchHit {
+                entry_index: entry_idx,
+                path: entry.path.clone(),
+                score,
+                size: entry.size,
+                snippet,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// Retrieve overlapping RAG text chunks directly from top-K matching documents inside `.hzip`.
+pub fn retrieve_rag_chunks(
+    archive_path: &Path,
+    query: &str,
+    top_k: usize,
+    chunk_size: usize,
+    overlap: usize,
+) -> Result<Vec<RagChunk>, String> {
+    let (mut f, _ver, payload_base, manifest) = read_manifest_and_base(archive_path)?;
+    let rag_idx = manifest
+        .rag_index
+        .as_ref()
+        .ok_or("이 .hzip 아카이브에는 RAG 검색 인덱스가 없습니다 (v3로 압축 필요).".to_string())?;
+
+    let ranked = rag_idx.search_bm25(query, top_k);
+    let solid_map: HashMap<i64, SolidBlockMeta> = manifest
+        .solid_blocks
+        .iter()
+        .map(|b| (b.id, b.clone()))
+        .collect();
+    let chunk_map: HashMap<usize, ChunkMeta> = manifest
+        .chunks
+        .iter()
+        .map(|c| (c.id, c.clone()))
+        .collect();
+    let mut block_cache: HashMap<i64, Vec<u8>> = HashMap::new();
+
+    let mut out = Vec::new();
+    for (entry_idx, score) in ranked {
+        if let Some(entry) = manifest.entries.get(entry_idx) {
+            let raw = decode_single_entry(
+                &mut f,
+                payload_base,
+                entry,
+                &solid_map,
+                &chunk_map,
+                &mut block_cache,
+            )?;
+            let text = String::from_utf8_lossy(&raw);
+            for (c_idx, chunk_str) in chunk_text(&text, chunk_size, overlap).into_iter().enumerate() {
+                out.push(RagChunk {
+                    source: entry.path.clone(),
+                    chunk_index: c_idx,
+                    score,
+                    text: chunk_str,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
 // =============================================================================
-// Archive Creation (Parallel Hashing + Solid LZMA2 + SHA-256 Dedup + HIER)
+// Archive Creation (v3: FastCDC + Solid LZMA2 + SHA-256 Dedup + HIER + RAG Index)
 // =============================================================================
 
 struct ScannedItem {
@@ -621,6 +899,19 @@ struct ScannedItem {
     sha256: String,
     incompressible: bool,
     use_hier: bool,
+    is_utf8_text: bool,
+}
+
+enum SolidPayloadItem {
+    File {
+        entry_idx: usize,
+        data: Vec<u8>,
+        is_hier: bool,
+    },
+    CdcChunk {
+        chunk_id: usize,
+        data: Vec<u8>,
+    },
 }
 
 pub fn compress_path<FProg, FLog>(
@@ -640,7 +931,6 @@ where
         return Err(format!("입력 경로를 찾을 수 없습니다: {}", input_path.display()));
     }
 
-    // Collect items
     let mut raw_items: Vec<(String, PathBuf, bool)> = Vec::new();
     if input_path.is_file() {
         let name = input_path
@@ -689,21 +979,20 @@ where
     let total_items = raw_items.len().max(1);
 
     log_cb(&format!(
-        "[압축 시작] {} -> {} (강도: {}, {}, 항목: {}개)",
+        "[압축 시작 v3] {} -> {} (강도: {}, {}, 항목: {}개)",
         input_path.display(),
         output_path.display(),
         level,
         if use_solid {
-            format!("멀티코어 솔리드 {}MB + 중복제거", solid_limit / (1024 * 1024))
+            format!("FastCDC + 솔리드 {}MB + RAG 인덱스", solid_limit / (1024 * 1024))
         } else {
-            "단일파일".to_string()
+            "단일파일 + RAG 인덱스".to_string()
         },
         raw_items.len()
     ));
 
-    progress_cb(0, total_items * 2, "파일 분석 및 SHA-256 해시 계산 중...");
+    progress_cb(0, total_items * 2, "파일 병렬 스캔 및 SHA-256 해싱 중...");
 
-    // Phase 1: Parallel SHA-256 hashing & compressibility classification
     let scanned_done = Arc::new(AtomicUsize::new(0));
     let scanned: Result<Vec<ScannedItem>, String> = raw_items
         .into_par_iter()
@@ -720,6 +1009,7 @@ where
                     sha256: String::new(),
                     incompressible: true,
                     use_hier: false,
+                    is_utf8_text: false,
                 });
             }
             let data = fs::read(&fs_path)
@@ -737,7 +1027,11 @@ where
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let incomp = looks_incompressible(&data, &ext_lower);
-            let use_hier = if !incomp && use_solid {
+            let sample_len = data.len().min(4096);
+            let is_utf8_text = !data.is_empty()
+                && !data[..sample_len].contains(&0)
+                && std::str::from_utf8(&data).is_ok();
+            let use_hier = if !incomp && use_solid && is_utf8_text {
                 hierarchical_encode(&data)
                     .map(|h| (h.len() as f64) < (data.len() as f64) * 0.85)
                     .unwrap_or(false)
@@ -755,11 +1049,12 @@ where
                 sha256: sha,
                 incompressible: incomp,
                 use_hier,
+                is_utf8_text,
             })
         })
         .collect();
     let scanned = scanned?;
-    progress_cb(total_items, total_items * 2, "중복 제거 및 솔리드 블록 구성 중...");
+    progress_cb(total_items, total_items * 2, "중복 제거 · FastCDC 청킹 · RAG 인덱싱 중...");
 
     let mut entries: Vec<ManifestEntry> = Vec::with_capacity(scanned.len());
     let mut payload_chunks: Vec<Vec<u8>> = Vec::new();
@@ -767,12 +1062,17 @@ where
     let mut total_orig: u64 = 0;
     let mut dedup_count: usize = 0;
     let mut dedup_saved_bytes: u64 = 0;
-    let mut mode_counts = [0usize; 3];
+    let mut cdc_chunk_dedup_saved: u64 = 0;
+    let mut mode_counts = [0usize; 4];
 
     let mut seen_hash: HashMap<(u64, String), usize> = HashMap::new();
     let mut dedup_links: Vec<(usize, usize)> = Vec::new();
-    // (entry_idx, ext_lower, fname_lower, fs_path, use_hier)
-    let mut solid_queue: Vec<(usize, String, String, PathBuf, bool)> = Vec::new();
+    // Solid file queue: (entry_idx, ext_lower, fname_lower, fs_path, use_hier)
+    let mut solid_file_queue: Vec<(usize, String, String, PathBuf, bool)> = Vec::new();
+    // FastCDC chunk table: chunk_sha256 -> chunk_id
+    let mut cdc_chunk_map: HashMap<String, usize> = HashMap::new();
+    let mut cdc_unique_chunks: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut rag_index = RagIndex::new();
 
     for item in scanned {
         if item.is_dir {
@@ -788,6 +1088,7 @@ where
                 solid_offset: 0,
                 solid_length: 0,
                 dedup: false,
+                chunk_ids: Vec::new(),
             });
             continue;
         }
@@ -796,6 +1097,16 @@ where
         let entry_idx = entries.len();
         let key = (item.size, item.sha256.clone());
 
+        // Index UTF-8 text documents into embedded RAG BM25 index
+        if item.is_utf8_text {
+            if let Ok(raw) = fs::read(&item.fs_path) {
+                if let Ok(text) = std::str::from_utf8(&raw) {
+                    rag_index.add_document(entry_idx, text);
+                }
+            }
+        }
+
+        // Whole-file SHA-256 Deduplication
         if item.size > 0 {
             if let Some(&canon_idx) = seen_hash.get(&key) {
                 entries.push(ManifestEntry {
@@ -810,6 +1121,7 @@ where
                     solid_offset: 0,
                     solid_length: 0,
                     dedup: true,
+                    chunk_ids: Vec::new(),
                 });
                 dedup_links.push((entry_idx, canon_idx));
                 dedup_count += 1;
@@ -826,7 +1138,7 @@ where
             let comp_len = comp.len() as u64;
             mode_counts[mode as usize] += 1;
             entries.push(ManifestEntry {
-                path: item.arc_path.clone(),
+                path: item.arc_path,
                 is_dir: false,
                 size: item.size,
                 compressed_size: comp_len,
@@ -837,24 +1149,42 @@ where
                 solid_offset: 0,
                 solid_length: 0,
                 dedup: false,
+                chunk_ids: Vec::new(),
             });
             payload_chunks.push(comp);
             current_offset += comp_len;
-            if !use_solid {
-                let ratio = if item.size > 0 {
-                    comp_len as f64 / item.size as f64 * 100.0
+        } else if !item.use_hier && item.size >= 32_768 {
+            // FastCDC chunk-level partial deduplication for compressible files >= 32 KB!
+            let raw = fs::read(&item.fs_path)
+                .map_err(|e| format!("파일 읽기 실패 ({}): {e}", item.fs_path.display()))?;
+            let mut cids = Vec::new();
+            for chunk_slice in fastcdc_split(&raw) {
+                let c_hash = sha256_hex(chunk_slice);
+                if let Some(&existing_cid) = cdc_chunk_map.get(&c_hash) {
+                    cids.push(existing_cid);
+                    cdc_chunk_dedup_saved += chunk_slice.len() as u64;
                 } else {
-                    100.0
-                };
-                log_cb(&format!(
-                    "  [{:10}] {} ({} B -> {} B, {:.2}%)",
-                    mode_name(mode),
-                    item.arc_path,
-                    item.size,
-                    comp_len,
-                    ratio
-                ));
+                    let cid = cdc_unique_chunks.len();
+                    cdc_chunk_map.insert(c_hash, cid);
+                    cdc_unique_chunks.push((cid, chunk_slice.to_vec()));
+                    cids.push(cid);
+                }
             }
+            mode_counts[MODE_FASTCDC as usize] += 1;
+            entries.push(ManifestEntry {
+                path: item.arc_path,
+                is_dir: false,
+                size: item.size,
+                compressed_size: 0,
+                offset: 0,
+                mode: MODE_FASTCDC,
+                sha256: item.sha256,
+                solid_block: -1,
+                solid_offset: 0,
+                solid_length: 0,
+                dedup: false,
+                chunk_ids: cids,
+            });
         } else {
             let mode = if item.use_hier {
                 MODE_HIERARCHICAL_LZMA2
@@ -873,8 +1203,9 @@ where
                 solid_offset: 0,
                 solid_length: 0,
                 dedup: false,
+                chunk_ids: Vec::new(),
             });
-            solid_queue.push((
+            solid_file_queue.push((
                 entry_idx,
                 item.ext_lower,
                 item.fname_lower,
@@ -884,22 +1215,16 @@ where
         }
     }
 
-    // Phase 2: Sort solid queue by (use_hier, ext, fname), chunk into batches, and compress IN PARALLEL!
-    solid_queue.sort_by(|a, b| a.4.cmp(&b.4).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    rag_index.finalize();
 
-    struct SolidBatchInput {
-        uncomp: Vec<u8>,
-        slices: Vec<(usize, u64, u64, bool)>, // (entry_idx, offset, len, is_hier)
-    }
+    // Phase 2: Build Solid Batches (files sorted by extension + FastCDC unique chunks)
+    solid_file_queue.sort_by(|a, b| a.4.cmp(&b.4).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
-    let mut batches: Vec<SolidBatchInput> = Vec::new();
-    let mut cur_uncomp: Vec<u8> = Vec::new();
-    let mut cur_slices: Vec<(usize, u64, u64, bool)> = Vec::new();
-
-    for (e_idx, _ext, _fname, fs_path, mut use_hier) in solid_queue {
+    let mut solid_items: Vec<SolidPayloadItem> = Vec::new();
+    for (e_idx, _ext, _fname, fs_path, mut use_hier) in solid_file_queue {
         let raw = fs::read(&fs_path)
             .map_err(|e| format!("파일 읽기 실패 ({}): {e}", fs_path.display()))?;
-        let data_for_solid = if use_hier {
+        let data = if use_hier {
             if let Some(h) = hierarchical_encode(&raw) {
                 h
             } else {
@@ -909,17 +1234,48 @@ where
         } else {
             raw
         };
+        solid_items.push(SolidPayloadItem::File {
+            entry_idx: e_idx,
+            data,
+            is_hier: use_hier,
+        });
+    }
+    for (cid, data) in cdc_unique_chunks {
+        solid_items.push(SolidPayloadItem::CdcChunk { chunk_id: cid, data });
+    }
 
-        if !cur_slices.is_empty() && cur_uncomp.len() + data_for_solid.len() > solid_limit {
+    enum SliceTarget {
+        File(usize, bool),
+        CdcChunk(usize),
+    }
+    struct SolidBatchInput {
+        uncomp: Vec<u8>,
+        slices: Vec<(SliceTarget, u64, u64)>,
+    }
+
+    let mut batches: Vec<SolidBatchInput> = Vec::new();
+    let mut cur_uncomp = Vec::new();
+    let mut cur_slices = Vec::new();
+
+    for item in solid_items {
+        let (target, data) = match item {
+            SolidPayloadItem::File {
+                entry_idx,
+                data,
+                is_hier,
+            } => (SliceTarget::File(entry_idx, is_hier), data),
+            SolidPayloadItem::CdcChunk { chunk_id, data } => (SliceTarget::CdcChunk(chunk_id), data),
+        };
+        if !cur_slices.is_empty() && cur_uncomp.len() + data.len() > solid_limit {
             batches.push(SolidBatchInput {
                 uncomp: std::mem::take(&mut cur_uncomp),
                 slices: std::mem::take(&mut cur_slices),
             });
         }
         let s_off = cur_uncomp.len() as u64;
-        let s_len = data_for_solid.len() as u64;
-        cur_uncomp.extend_from_slice(&data_for_solid);
-        cur_slices.push((e_idx, s_off, s_len, use_hier));
+        let s_len = data.len() as u64;
+        cur_uncomp.extend_from_slice(&data);
+        cur_slices.push((target, s_off, s_len));
     }
     if !cur_slices.is_empty() {
         batches.push(SolidBatchInput {
@@ -935,7 +1291,6 @@ where
         &format!("멀티코어 솔리드 LZMA2 압축 중 ({num_batches}개 블록)..."),
     );
 
-    // Parallel LZMA2 compression across all solid blocks!
     let compressed_batches: Result<Vec<(SolidBatchInput, Vec<u8>)>, String> = batches
         .into_par_iter()
         .map(|batch| {
@@ -946,32 +1301,13 @@ where
     let compressed_batches = compressed_batches?;
 
     let mut solid_blocks: Vec<SolidBlockMeta> = Vec::new();
-    for (batch, comp) in compressed_batches {
-        if comp.len() >= batch.uncomp.len() {
-            // Fall back to STORE
-            for (e_idx, s_off, s_len, is_hier) in batch.slices {
-                let slice = &batch.uncomp[s_off as usize..(s_off + s_len) as usize];
-                let orig = if is_hier {
-                    hierarchical_decode(slice)?
-                } else {
-                    slice.to_vec()
-                };
-                let orig_len = orig.len() as u64;
-                entries[e_idx].mode = MODE_STORE;
-                entries[e_idx].solid_block = -1;
-                entries[e_idx].offset = current_offset;
-                entries[e_idx].compressed_size = orig_len;
-                payload_chunks.push(orig);
-                current_offset += orig_len;
-                mode_counts[MODE_STORE as usize] += 1;
-            }
-            continue;
-        }
+    let mut chunk_metas: Vec<ChunkMeta> = Vec::new();
 
+    for (batch, comp) in compressed_batches {
         let block_id = solid_blocks.len() as i64;
         let comp_len = comp.len() as u64;
         let uncomp_len = batch.uncomp.len() as u64;
-        let file_cnt = batch.slices.len();
+        let item_cnt = batch.slices.len();
 
         solid_blocks.push(SolidBlockMeta {
             id: block_id,
@@ -982,24 +1318,38 @@ where
         payload_chunks.push(comp);
         current_offset += comp_len;
 
-        for (e_idx, s_off, s_len, is_hier) in batch.slices {
-            let m = if is_hier {
-                MODE_HIERARCHICAL_LZMA2
-            } else {
-                MODE_LZMA2
-            };
-            entries[e_idx].mode = m;
-            entries[e_idx].solid_block = block_id;
-            entries[e_idx].solid_offset = s_off;
-            entries[e_idx].solid_length = s_len;
-            mode_counts[m as usize] += 1;
+        for (target, s_off, s_len) in batch.slices {
+            match target {
+                SliceTarget::File(e_idx, is_hier) => {
+                    let m = if is_hier {
+                        MODE_HIERARCHICAL_LZMA2
+                    } else {
+                        MODE_LZMA2
+                    };
+                    entries[e_idx].mode = m;
+                    entries[e_idx].solid_block = block_id;
+                    entries[e_idx].solid_offset = s_off;
+                    entries[e_idx].solid_length = s_len;
+                    mode_counts[m as usize] += 1;
+                }
+                SliceTarget::CdcChunk(cid) => {
+                    chunk_metas.push(ChunkMeta {
+                        id: cid,
+                        solid_block: block_id,
+                        solid_offset: s_off,
+                        solid_length: s_len,
+                    });
+                }
+            }
         }
 
         let ratio = comp_len as f64 / uncomp_len.max(1) as f64 * 100.0;
         log_cb(&format!(
-            "  [SOLID #{block_id:02}] {file_cnt}개 파일 ({uncomp_len} B -> {comp_len} B, {ratio:.2}%)"
+            "  [SOLID #{block_id:02}] {item_cnt}개 항목 ({uncomp_len} B -> {comp_len} B, {ratio:.2}%)"
         ));
     }
+
+    chunk_metas.sort_by_key(|c| c.id);
 
     // Phase 3: Wire deduplicated entries
     for (dup_idx, canon_idx) in dedup_links {
@@ -1007,22 +1357,27 @@ where
         let dup = &mut entries[dup_idx];
         dup.mode = canon.mode;
         dup.solid_block = canon.solid_block;
-        if canon.solid_block >= 0 {
-            dup.solid_offset = canon.solid_offset;
-            dup.solid_length = canon.solid_length;
-        } else {
-            dup.offset = canon.offset;
-            dup.compressed_size = canon.compressed_size;
-        }
+        dup.solid_offset = canon.solid_offset;
+        dup.solid_length = canon.solid_length;
+        dup.offset = canon.offset;
+        dup.compressed_size = canon.compressed_size;
+        dup.chunk_ids = canon.chunk_ids;
     }
 
     // Phase 4: Serialize manifest & write archive
     progress_cb(total_items * 2 - 1, total_items * 2, "아카이브 파일 저장 중...");
+    let rag_indexed_docs = rag_index.doc_count;
     let manifest = Manifest {
         version: FORMAT_VERSION,
         created_at: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
         level,
         solid_blocks,
+        chunks: chunk_metas,
+        rag_index: if rag_indexed_docs > 0 {
+            Some(rag_index)
+        } else {
+            None
+        },
         entries,
     };
     let manifest_json =
@@ -1047,16 +1402,10 @@ where
     header[6..8].copy_from_slice(&0u16.to_le_bytes());
     header[8..12].copy_from_slice(&(manifest_zlib.len() as u32).to_le_bytes());
 
-    out_file
-        .write_all(&header)
-        .map_err(|e| format!("헤더 쓰기 실패: {e}"))?;
-    out_file
-        .write_all(&manifest_zlib)
-        .map_err(|e| format!("매니페스트 쓰기 실패: {e}"))?;
+    out_file.write_all(&header).map_err(|e| format!("헤더 쓰기 실패: {e}"))?;
+    out_file.write_all(&manifest_zlib).map_err(|e| format!("매니페스트 쓰기 실패: {e}"))?;
     for chunk in &payload_chunks {
-        out_file
-            .write_all(chunk)
-            .map_err(|e| format!("페이로드 쓰기 실패: {e}"))?;
+        out_file.write_all(chunk).map_err(|e| format!("페이로드 쓰기 실패: {e}"))?;
     }
     out_file.flush().map_err(|e| format!("파일 플러시 실패: {e}"))?;
 
@@ -1071,16 +1420,8 @@ where
     };
 
     log_cb(&format!(
-        "[압축 완료] 원본: {} B -> 아카이브: {} B ({:.2}%{}), 소요: {:.2}초",
-        total_orig,
-        archive_size,
-        overall_ratio,
-        if dedup_count > 0 {
-            format!(", 중복 제거 {}개 ({} B)", dedup_count, dedup_saved_bytes)
-        } else {
-            String::new()
-        },
-        elapsed
+        "[압축 완료 v3] 원본: {} B -> 아카이브: {} B ({:.2}% | 파일중복 {}개, 청크중복 {} B 절감, RAG {}문서), 소요: {:.2}초",
+        total_orig, archive_size, overall_ratio, dedup_count, cdc_chunk_dedup_saved, rag_indexed_docs, elapsed
     ));
     progress_cb(total_items * 2, total_items * 2, "압축 완료");
 
@@ -1094,13 +1435,15 @@ where
         solid_blocks: manifest.solid_blocks.len(),
         dedup_count,
         dedup_saved_bytes,
+        cdc_chunk_dedup_saved,
+        rag_indexed_docs,
         mode_counts,
         elapsed_sec: elapsed,
     })
 }
 
 // =============================================================================
-// Archive Extraction & SHA-256 Verification (Supports v1 & v2)
+// Archive Extraction & SHA-256 Verification (Supports v1, v2, and v3)
 // =============================================================================
 
 pub fn extract_archive<FProg, FLog>(
@@ -1115,35 +1458,17 @@ where
 {
     let t0 = Instant::now();
     fs::create_dir_all(output_dir).map_err(|e| format!("출력 폴더 생성 실패: {e}"))?;
-    let mut f = File::open(archive_path).map_err(|e| format!("아카이브 열기 실패: {e}"))?;
+    let (mut f, version, payload_base, manifest) = read_manifest_and_base(archive_path)?;
 
-    let mut header = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header)
-        .map_err(|_| "유효하지 않은 HZip 파일입니다 (헤더 손상)".to_string())?;
-    if &header[0..4] != MAGIC {
-        return Err("유효하지 않은 HZip 매직 헤더입니다".to_string());
-    }
-    let version = u16::from_le_bytes([header[4], header[5]]);
-    if version != 1 && version != 2 {
-        return Err(format!("지원하지 않는 HZip 버전입니다: v{version}"));
-    }
-    let manifest_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-    let mut m_zlib = vec![0u8; manifest_len];
-    f.read_exact(&mut m_zlib)
-        .map_err(|_| "매니페스트가 손상되었습니다".to_string())?;
-
-    let mut dec = ZlibDecoder::new(&m_zlib[..]);
-    let mut m_json = String::new();
-    dec.read_to_string(&mut m_json)
-        .map_err(|e| format!("매니페스트 압축 해제 실패: {e}"))?;
-    let manifest: Manifest =
-        serde_json::from_str(&m_json).map_err(|e| format!("매니페스트 파싱 실패: {e}"))?;
-
-    let payload_base = (HEADER_SIZE + manifest_len) as u64;
     let solid_map: HashMap<i64, SolidBlockMeta> = manifest
         .solid_blocks
         .into_iter()
         .map(|b| (b.id, b))
+        .collect();
+    let chunk_map: HashMap<usize, ChunkMeta> = manifest
+        .chunks
+        .into_iter()
+        .map(|c| (c.id, c))
         .collect();
 
     log_cb(&format!(
@@ -1161,12 +1486,10 @@ where
         validated.push((entry, target));
     }
 
-    // Sort by solid_block so each solid block is decompressed at most once
     validated.sort_by_key(|(e, _)| e.solid_block);
 
     let total_items = validated.len().max(1);
-    let mut cached_block_id: Option<i64> = None;
-    let mut cached_block_data: Vec<u8> = Vec::new();
+    let mut block_cache: HashMap<i64, Vec<u8>> = HashMap::new();
     let mut verified_files = 0usize;
     let mut total_bytes = 0u64;
 
@@ -1179,62 +1502,19 @@ where
             continue;
         }
 
-        let raw_data: Vec<u8> = if entry.solid_block >= 0 {
-            if cached_block_id != Some(entry.solid_block) {
-                let blk = solid_map
-                    .get(&entry.solid_block)
-                    .ok_or_else(|| format!("누락된 솔리드 블록 #{}", entry.solid_block))?;
-                f.seek(SeekFrom::Start(payload_base + blk.offset))
-                    .map_err(|e| format!("Seek 실패: {e}"))?;
-                let mut comp = vec![0u8; blk.compressed_size as usize];
-                f.read_exact(&mut comp)
-                    .map_err(|_| format!("솔리드 블록 #{} 손상", entry.solid_block))?;
-                cached_block_data = lzma2_decompress(&comp)?;
-                cached_block_id = Some(entry.solid_block);
-            }
-            let start = entry.solid_offset as usize;
-            let end = start + entry.solid_length as usize;
-            if end > cached_block_data.len() {
-                return Err(format!("솔리드 오프셋 초과: {}", entry.path));
-            }
-            let slice = &cached_block_data[start..end];
-            if entry.mode == MODE_HIERARCHICAL_LZMA2 {
-                hierarchical_decode(slice)?
-            } else {
-                slice.to_vec()
-            }
-        } else {
-            f.seek(SeekFrom::Start(payload_base + entry.offset))
-                .map_err(|e| format!("Seek 실패: {e}"))?;
-            let mut comp = vec![0u8; entry.compressed_size as usize];
-            f.read_exact(&mut comp)
-                .map_err(|_| format!("페이로드 손상: {}", entry.path))?;
-            match entry.mode {
-                MODE_STORE => comp,
-                MODE_LZMA2 => lzma2_decompress(&comp)?,
-                MODE_HIERARCHICAL_LZMA2 => {
-                    let pre = lzma2_decompress(&comp)?;
-                    hierarchical_decode(&pre)?
-                }
-                m => return Err(format!("지원하지 않는 압축 모드: {m}")),
-            }
-        };
+        // Keep block_cache bounded to at most 4 blocks for RAM efficiency during full extract
+        if block_cache.len() > 4 && entry.mode != MODE_FASTCDC {
+            block_cache.clear();
+        }
 
-        if raw_data.len() as u64 != entry.size {
-            return Err(format!(
-                "무결성 오류 (크기 불일치) {}: 예상 {} B, 실제 {} B",
-                entry.path,
-                entry.size,
-                raw_data.len()
-            ));
-        }
-        let actual_sha = sha256_hex(&raw_data);
-        if actual_sha != entry.sha256 {
-            return Err(format!(
-                "SHA-256 무결성 검증 실패 ({}): 파일이 변조되었거나 손상되었습니다",
-                entry.path
-            ));
-        }
+        let raw_data = decode_single_entry(
+            &mut f,
+            payload_base,
+            &entry,
+            &solid_map,
+            &chunk_map,
+            &mut block_cache,
+        )?;
 
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)

@@ -5,9 +5,10 @@ use std::thread;
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, Vec2};
 
 use crate::engine::{
-    compress_path, extract_archive, inspect_archive, mode_name, ArchivePreview, MODE_HIERARCHICAL_LZMA2,
-    MODE_LZMA2, MODE_STORE,
+    compress_path, extract_archive, inspect_archive, mode_name, search_archive_rag, ArchivePreview,
+    MODE_FASTCDC, MODE_HIERARCHICAL_LZMA2, MODE_LZMA2, MODE_STORE,
 };
+use crate::rag::RagSearchHit;
 use crate::shell;
 use crate::updater::{self, UpdateInfo};
 
@@ -32,6 +33,7 @@ enum WorkerMsg {
         output_dir: PathBuf,
     },
     PreviewLoaded(ArchivePreview),
+    RagSearchDone(Vec<RagSearchHit>),
     UpdateChecked(UpdateInfo),
     UpdateError(String),
     Error(String),
@@ -110,6 +112,8 @@ pub struct HZipGuiApp {
     last_output_dir: Option<PathBuf>,
     preview: Option<ArchivePreview>,
     preview_search: String,
+    rag_query: String,
+    rag_hits: Vec<RagSearchHit>,
     shell_registered: bool,
     update_repo: String,
     update_checking: bool,
@@ -139,6 +143,8 @@ impl HZipGuiApp {
             last_output_dir: None,
             preview: None,
             preview_search: String::new(),
+            rag_query: String::new(),
+            rag_hits: Vec::new(),
             shell_registered: shell::is_registered(),
             update_repo: updater::get_update_repo(),
             update_checking: false,
@@ -386,7 +392,13 @@ impl HZipGuiApp {
                         format_bytes(prev.archive_size)
                     );
                     self.preview_search.clear();
+                    self.rag_query.clear();
+                    self.rag_hits.clear();
                     self.preview = Some(prev);
+                }
+                WorkerMsg::RagSearchDone(hits) => {
+                    self.status = format!("RAG 전문 검색 완료: {}건 일치", hits.len());
+                    self.rag_hits = hits;
                 }
                 WorkerMsg::UpdateChecked(info) => {
                     self.update_checking = false;
@@ -821,7 +833,7 @@ impl eframe::App for HZipGuiApp {
                             };
                             ui.label(
                                 RichText::new(format!(
-                                    "v{} · 강도 {} · 파일 {}개 · 원본 {} -> 아카이브 {} ({:.2}%) · 솔리드 블록 {}개 · 중복 제거 {}개 ({})",
+                                    "v{} · 강도 {} · 파일 {}개 · 원본 {} -> 아카이브 {} ({:.2}%) · 솔리드 {}블록 · FastCDC {}청크 · 중복제거 {}개 · RAG {}문서",
                                     prev.version,
                                     prev.level,
                                     prev.total_files,
@@ -829,13 +841,78 @@ impl eframe::App for HZipGuiApp {
                                     format_bytes(prev.archive_size),
                                     ratio,
                                     prev.solid_blocks_count,
+                                    prev.cdc_chunks_count,
                                     prev.dedup_count,
-                                    format_bytes(prev.dedup_saved_bytes)
+                                    prev.rag_indexed_docs
                                 ))
-                                .size(11.0)
+                                .size(10.8)
                                 .color(text_muted),
                             );
                             ui.add_space(6.0);
+
+                            // RAG Full-Text Search Bar (when archive has embedded RAG index)
+                            if prev.rag_indexed_docs > 0 {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("RAG 내용 검색:").strong().size(11.5).color(accent));
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.rag_query)
+                                            .hint_text("압축 풀지 않고 문서 내용 키워드 검색...")
+                                            .desired_width(240.0),
+                                    );
+                                    let enter_pressed =
+                                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if ui.button("검색").clicked() || enter_pressed {
+                                        let q = self.rag_query.trim().to_string();
+                                        if !q.is_empty() {
+                                            let arc = prev.archive_path.clone();
+                                            let tx = self.tx.clone();
+                                            let ctx_c = ctx.clone();
+                                            self.status = format!("RAG 검색 중: \"{q}\"...");
+                                            thread::spawn(move || {
+                                                match search_archive_rag(&arc, &q, 10) {
+                                                    Ok(hits) => {
+                                                        let _ = tx.send(WorkerMsg::RagSearchDone(hits));
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = tx.send(WorkerMsg::Error(e));
+                                                    }
+                                                }
+                                                ctx_c.request_repaint();
+                                            });
+                                        }
+                                    }
+                                    if !self.rag_hits.is_empty() && ui.button("지우기").clicked() {
+                                        self.rag_hits.clear();
+                                    }
+                                });
+                                if !self.rag_hits.is_empty() {
+                                    ui.add_space(4.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("rag_hits_scroll")
+                                        .max_height(110.0)
+                                        .show(ui, |ui| {
+                                            for (i, hit) in self.rag_hits.iter().enumerate() {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{}. {} (BM25 {:.2})",
+                                                        i + 1,
+                                                        hit.path,
+                                                        hit.score
+                                                    ))
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(accent),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&hit.snippet)
+                                                        .size(10.5)
+                                                        .color(text_muted),
+                                                );
+                                            }
+                                        });
+                                    ui.separator();
+                                }
+                            }
 
                             ui.horizontal(|ui| {
                                 ui.label("검색:");
@@ -878,6 +955,8 @@ impl eframe::App for HZipGuiApp {
                                                 ui.label(RichText::new(format_bytes(e.size)).size(11.0));
                                                 let badge = if e.dedup {
                                                     ("DEDUP", Color32::from_rgb(180, 83, 9))
+                                                } else if e.mode == MODE_FASTCDC {
+                                                    ("FASTCDC", Color32::from_rgb(14, 116, 144))
                                                 } else if e.mode == MODE_HIERARCHICAL_LZMA2 {
                                                     ("HIER+LZMA2", purple)
                                                 } else if e.mode == MODE_LZMA2 {

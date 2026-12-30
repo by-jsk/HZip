@@ -2,13 +2,16 @@
 
 mod engine;
 mod gui;
+mod rag;
 mod shell;
 mod updater;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::engine::{compress_path, extract_archive, inspect_archive};
+use crate::engine::{
+    compress_path, extract_archive, inspect_archive, retrieve_rag_chunks, search_archive_rag,
+};
 use crate::gui::{run_gui, StartupAction};
 
 #[cfg(windows)]
@@ -34,6 +37,9 @@ fn print_usage() {
     println!("  HZip.exe c <입력경로> <출력.hzip> [-l 1~9]   압축");
     println!("  HZip.exe x <아카이브.hzip> <출력폴더>        해제 및 SHA-256 검증");
     println!("  HZip.exe l <아카이브.hzip>                   내부 파일 목록 출력");
+    println!("  HZip.exe search <아카이브.hzip> <질의> [-k 5] [--json]  압축 해제 없이 RAG BM25 검색");
+    println!("  HZip.exe rag-chunks <아카이브.hzip> <질의> [-k 5]       RAG용 텍스트 청크 JSON 추출");
+    println!("  HZip.exe update                              GitHub Releases 자동 업데이트");
 }
 
 fn main() -> ExitCode {
@@ -147,6 +153,97 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("[오류] {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "search" => {
+            if args.len() < 3 {
+                print_usage();
+                return ExitCode::FAILURE;
+            }
+            let arc = PathBuf::from(&args[1]);
+            let query = &args[2];
+            let mut top_k = 5usize;
+            let mut as_json = false;
+            let mut i = 3;
+            while i < args.len() {
+                if (args[i] == "-k" || args[i] == "--top-k") && i + 1 < args.len() {
+                    if let Ok(v) = args[i + 1].parse::<usize>() {
+                        top_k = v.max(1);
+                    }
+                    i += 2;
+                } else if args[i] == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            match search_archive_rag(&arc, query, top_k) {
+                Ok(hits) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&hits).unwrap_or_default());
+                    } else if hits.is_empty() {
+                        println!("검색 결과가 없습니다: {query}");
+                    } else {
+                        for (idx, h) in hits.iter().enumerate() {
+                            println!(
+                                "[{}] (점수 {:.2}) {} ({} B)\n    {}",
+                                idx + 1,
+                                h.score,
+                                h.path,
+                                h.size,
+                                h.snippet
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("[검색 오류] {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "rag-chunks" => {
+            if args.len() < 3 {
+                print_usage();
+                return ExitCode::FAILURE;
+            }
+            let arc = PathBuf::from(&args[1]);
+            let query = &args[2];
+            let mut top_k = 5usize;
+            let mut chunk_size = 800usize;
+            let mut overlap = 100usize;
+            let mut i = 3;
+            while i < args.len() {
+                if (args[i] == "-k" || args[i] == "--top-k") && i + 1 < args.len() {
+                    if let Ok(v) = args[i + 1].parse::<usize>() {
+                        top_k = v.max(1);
+                    }
+                    i += 2;
+                } else if args[i] == "--chunk-size" && i + 1 < args.len() {
+                    if let Ok(v) = args[i + 1].parse::<usize>() {
+                        chunk_size = v.max(64);
+                    }
+                    i += 2;
+                } else if args[i] == "--overlap" && i + 1 < args.len() {
+                    if let Ok(v) = args[i + 1].parse::<usize>() {
+                        overlap = v;
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            match retrieve_rag_chunks(&arc, query, top_k, chunk_size, overlap) {
+                Ok(chunks) => {
+                    println!("{}", serde_json::to_string_pretty(&chunks).unwrap_or_default());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("[RAG 오류] {e}");
                     ExitCode::FAILURE
                 }
             }
