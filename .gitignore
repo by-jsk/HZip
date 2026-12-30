@@ -1,0 +1,19 @@
+# Rust build artifacts
+rust/target/
+
+# Python build artifacts & cache
+python/__pycache__/
+python/build/
+python/dist/
+python/*.spec
+*.pyc
+
+# Test / temporary archives
+*.hzip
+*.zip
+*.7z
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
