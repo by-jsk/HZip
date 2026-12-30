@@ -977,11 +977,19 @@ impl eframe::App for HZipGuiApp {
 }
 
 pub fn run_gui(startup_action: StartupAction) -> Result<(), String> {
+    let icon_rgba = include_bytes!("../assets/hzip_icon_64.rgba").to_vec();
+    let icon_data = std::sync::Arc::new(egui::IconData {
+        rgba: icon_rgba,
+        width: 64,
+        height: 64,
+    });
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([660.0, 560.0])
             .with_min_inner_size([560.0, 380.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(icon_data),
         ..Default::default()
     };
     eframe::run_native(

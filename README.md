@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/hzip_icon.png" alt="HZip Icon" width="112" />
+</p>
+
 # HZip — 계층적 무손실 파일 압축 프로그램 (Rust Native & Python)
 
 **HZip**은 구조화된 텍스트·로그·소스코드·개발 워크스페이스 환경에서 **100% Bit-Exact 무손실**을 보장하면서도 기존 ZIP 및 7-Zip을 크게 앞서는 압축률과 속도를 달성하기 위해 설계된 Windows용 차세대 파일 압축 프로그램입니다.
